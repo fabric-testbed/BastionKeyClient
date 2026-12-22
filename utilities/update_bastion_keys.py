@@ -42,6 +42,7 @@ from bastion_key_client.bastion_key import BastionKey
 
 from bastion_key_client.bastion_ansible import BastionAnsibleUserList
 from bastion_key_client.bastion_homedir import HomedirScanner
+from bastion_key_client.state_files import apply_defaults, ensure_parent_dir, write_private_text
 
 
 TSFORMAT = "%Y-%m-%d %H:%M:%S%z"
@@ -77,20 +78,7 @@ if __name__ == "__main__":
 
     # massage the config with defaults
     dotconfig = dotenv.dotenv_values(args.config)
-    if not dotconfig.get("LOG_FILE"):
-        dotconfig["LOG_FILE"] = 'stdout'
-    if not dotconfig.get("TIMESTAMP_FILE"):
-        dotconfig["TIMESTAMP_FILE"] = "/tmp/bastion-timestamp"
-    if not dotconfig.get("UIS_HOST_URL"):
-        dotconfig["UIS_HOST_URL"] = "https://127.0.0.1:8443/"
-    if not dotconfig.get("BACKOFF_PERIOD"):
-        dotconfig["BACKOFF_PERIOD"] = "1440"  # one day
-    if not dotconfig.get("HOME_PREFIX"):
-        dotconfig["HOME_PREFIX"] = "/home"
-    if not dotconfig.get("LOCK_FILE"):
-        dotconfig["LOCK_FILE"] = "/tmp/bastion-timestamp.lock"
-    if not dotconfig.get("EXTRA_VARS_FILE"):
-        dotconfig["EXTRA_VARS_FILE"] = "/tmp/bastion-users.json"
+    apply_defaults(dotconfig)
 
     logging.basicConfig()
     logger = logging.getLogger('bastion-key-client')
