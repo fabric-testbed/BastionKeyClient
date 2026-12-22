@@ -124,14 +124,16 @@ following parameters can be specified:
 | UIS_HOST_URL          | O                         | https://127.0.0.1:8443/     | UIS/CoreAPI URL                                                                                                                                               |
 | UIS_HOST_SSL_VALIDATE | O                         | True                        | UIS/CoreAPI SSL validation. Warnings from urllib will be printed if `False`                                                                                   |
 | UIS_API_SECRET        | M                         |                             | UIS/CoreAPI secret string                                                                                                                                     |
-| TIMESTAMP_FILE        | O                         | /tmp/bastion-timestamp      |                                                                                                                                                               |
-| LOCK_FILE             | O                         | /tmp/bastion-timestamp.lock |                                                                                                                                                               |
+| TIMESTAMP_FILE        | O                         | /var/lib/bastion-key-client/bastion-timestamp      |                                                                                                                                                               |
+| LOCK_FILE             | O                         | /run/bastion-key-client/bastion-timestamp.lock |                                                                                                                                                               |
 | LOG_FILE              | O                         | stdout                      | Can be 'stdout' or a file name                                                                                                                                | 
-| EXTRA_VARS_FILE       | O                         | /tmp/bastion-users.json     | File to which --extra-vars (account and key information) of the Ansible role are saved prior to execution. Normally deleted after completion.                 |
+| EXTRA_VARS_FILE       | O                         | /var/lib/bastion-key-client/bastion-users.json     | File to which --extra-vars (account and key information) of the Ansible role are saved prior to execution. Normally deleted after completion.                 |
 | BACKOFF_PERIOD        | O                         | 1440                        | In minutes                                                                                                                                                    | 
 | EXCLUDE_LIST_FILE     | M                         |                             | Exclude home directories of these users (white space separated). To serve as a reminder, no default is provided, script exits with an error if not specified. |
 | HOME_PREFIX           | O                         | /home                       |
 | WITH_PREJUDICE        | O                         | False                       | If `True` remove keys that don't have a timestamp                                                                                                             |
+
+State files no longer default to the world-writable `/tmp` directory. Deployments relying on the defaults should provision `/var/lib/bastion-key-client` and `/run/bastion-key-client` for the service account (the script creates them with mode `0700` when it can, and writes state files with mode `0600` without following symlinks). Explicitly configured paths are unchanged. On the first run after upgrading, no timestamp exists at the new location, so the configured backoff period applies.
 
 ## Logging
 
@@ -140,7 +142,7 @@ variable to an absolute path of the log file (see Configuration section).
 
 If using `-d` debug option, `stdout` is always used for logging and LOG_FILE setting is ignored.
 
-In addition the built-in ansible role has an ansible.cfg file that sets log path to `/tmp/bastion-ansible.log`.
+In addition the built-in ansible role has an ansible.cfg file that sets log path to `/var/log/bastion-ansible.log`.
 You can change this configuration on an already deployed system by editing this file typically located
 some place like `/usr/local/lib/python3.10/site-packages/bastion_key_client/ansible/fabric-bastion/ansible.cfg`.
 
