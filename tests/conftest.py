@@ -45,6 +45,7 @@ class Runner:
         (tmp_path / "exclude").write_text("root")
         (tmp_path / "home").mkdir()
         self.playbook_runs = []
+        self.playbook_status = 0
         self.scans = []
         self.config = {
             "UIS_HOST_URL": HOST,
@@ -82,7 +83,7 @@ def run(tmp_path, monkeypatch):
 
     def run_command(**kwargs):
         runner.playbook_runs.append(runner.extra_vars.read_text())
-        return "", "", 0
+        return "", "", runner.playbook_status
 
     real_scan = module.HomedirScanner.scan
 

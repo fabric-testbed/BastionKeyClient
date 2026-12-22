@@ -11,6 +11,10 @@ Client for automatically managing SSH keys in bastion hosts
   query parameter remains as a fallback for when no token is configured.
 - A failed API call now stops the run with a non-zero exit code: no home directory scan, no playbook, and
   the saved timestamp stays where it was so that the next run repeats the query.
+- A failed Ansible playbook now exits with code 252, keeps the extra-vars file and leaves the timestamp where it was.
+- `-t` no longer advances the timestamp.
+- The built-in `ansible.cfg` no longer uses the `yaml` callback, which was removed from recent Ansible releases and
+  stopped the playbook from running at all.
 - `UIS_HOST_SSL_VALIDATE` is case-insensitive. See [Upgrading to 1.10.0](#upgrading-to-1100).
 - Added a request timeout (`UIS_API_TIMEOUT`).
 - Raised the minimum versions of `requests`, `urllib3`, `filelock` and `python-dotenv` past known advisories.
@@ -39,8 +43,8 @@ their expiration date encoded as `..._(2021-11-11 11:11:11+0000)_` and expires/r
 UIS/CoreAPI provides the keys including the comment-encoded expiration date, login and full name of
 each affected user as part of the return of the `bastionkeys_get` endpoint. 
 
-The script saves the time of its last successful query as UTC timestamp in a file and uses that as a parameter in the next
-invocation. If the API call fails the file is left alone. If no valid file exists it uses a preconfigured _backoff_ period to scan for keys. 
+The script saves the query time of its last successful run as UTC timestamp in a file and uses that as a parameter in the next
+invocation. If the API call or the playbook fails, or in test mode (`-t`), the file is left alone. If no valid file exists it uses a preconfigured _backoff_ period to scan for keys. 
 
 The script can reach into any home directory avoiding those that are
 specified on a special exclude list as part of its configuration. 
@@ -149,12 +153,21 @@ following parameters can be specified:
 
 | Code | Meaning                                                                                            |
 |------|----------------------------------------------------------------------------------------------------|
-| 0    | The query succeeded. The result of the Ansible playbook is logged but does not affect the exit code |
+| 0    | Success: the changes were applied, or there were none (with `-t`: the extra-vars file was written if needed) |
 | 1    | Unexpected error (Python traceback on stderr)                                                      |
 | 2    | Invalid command line                                                                               |
+| 252  | The Ansible playbook failed. The extra-vars file is kept for inspection, the next run repeats the query |
 | 253  | The API call failed. Nothing was changed, the next run repeats the query                           |
 | 254  | Another instance holds the lock file                                                               |
 | 255  | Configuration error, including a missing, unreadable or malformed credential                       |
+
+After code 252 or 253 the timestamp is not advanced. If the failure persists, every run repeats the same, growing time
+window until the cause is fixed: the changes stay queued, but one account that makes the playbook fail can hold up the updates
+for everybody else. Monitor for these codes, especially when cron output is discarded. For 252, look at
+`EXTRA_VARS_FILE` (overwritten by the next run) and at the Ansible log.
+
+The role ignores errors on individual keys (`ignore_errors` on the `authorized_key` task), so a key that could not be added
+or removed does not produce code 252. It only shows up in the Ansible log.
 
 ## Upgrading to 1.10.0
 
@@ -168,9 +181,9 @@ following parameters can be specified:
    it is not sent while a token is configured, and it is **not** used if the token is unreadable, malformed or
    rejected by the server.
 3. Confirm that it works: the log should show `Using time ... to query UIS/CoreAPI with token id ...` followed by
-   `Retrieved ... keys`, and the exit code should be 0. If you check with `-t`, use a copy of the `.env` file with a
-   different `TIMESTAMP_FILE` and `EXTRA_VARS_FILE`: `-t` also advances the timestamp, so the changes it
-   retrieves would otherwise never be applied.
+   `Retrieved ... keys`, and the exit code should be 0. Checking with `-t` is safe with the live `.env` file:
+   it applies nothing and does not advance the timestamp, so the next normal run still fetches the same changes. It does take
+   the lock, so a cron run that starts meanwhile may exit with code 254, and it writes `EXTRA_VARS_FILE`.
 4. Remove `UIS_API_SECRET` from the `.env` file.
 
 **Check `UIS_HOST_SSL_VALIDATE` before upgrading.** Earlier versions verified the server certificate only if the value
@@ -214,7 +227,7 @@ $ docker run --rm -v $(pwd):/app -w /app python:3.10-slim \
 ### Test mode
 
 The script supports a `-t` flag that queries the CoreAPI endpoint and generates the Ansible
-extra-vars JSON file without executing the playbook. Combined with `-d` for debug output:
+extra-vars JSON file without executing the playbook or advancing the timestamp. Combined with `-d` for debug output:
 ```bash
 $ update_bastion_keys.py -c /path/to/.env -t -d
 ```

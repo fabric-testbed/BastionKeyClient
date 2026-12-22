@@ -9,7 +9,7 @@ from conftest import OLD_TIMESTAMP, SECRET, TOKEN, TOKEN_ID, TOKEN_SECRET, URL
 
 KEY = {"gecos": "Jo Doe", "login": "jdoe", "public_openssh": "ssh-rsa AAAA comment", "status": "active"}
 FORMAT = "%Y-%m-%d %H:%M:%S%z"
-CONFIG_ERROR, FETCH_ERROR = -1, -3
+CONFIG_ERROR, FETCH_ERROR, PLAYBOOK_ERROR = -1, -3, -4
 
 FAILURES = {
     "401": dict(status=401, json={"errors": []}),
@@ -141,6 +141,30 @@ def test_test_mode_writes_the_file_but_does_not_run_the_playbook(run, http):
     assert run("-t", UIS_API_TOKEN=TOKEN) == 0
     assert run.playbook_runs == []
     assert run.extra_vars.exists()
+    assert run.timestamp.read_text() == OLD_TIMESTAMP
+
+
+def test_test_mode_does_not_create_a_timestamp(run, http):
+    run.timestamp.unlink()
+    http.get(URL, json=ok())
+    assert run("-t", UIS_API_TOKEN=TOKEN) == 0
+    assert not run.timestamp.exists()
+
+
+def test_failed_playbook_is_repeated_until_it_succeeds(run, http):
+    http.get(URL, json=ok(KEY))
+    run.playbook_status = 2
+    for _ in range(2):
+        assert run(UIS_API_TOKEN=TOKEN) == PLAYBOOK_ERROR
+        assert run.timestamp.read_text() == OLD_TIMESTAMP
+        assert "jdoe" in run.extra_vars.read_text()
+    assert "ERROR - Ansible playbook failed with status 2" in run.log.read_text()
+
+    run.playbook_status = 0
+    assert run(UIS_API_TOKEN=TOKEN) == 0
+    assert [c.request.params["since_date"] for c in http.calls] == [OLD_TIMESTAMP] * 3
+    assert run.timestamp.read_text() != OLD_TIMESTAMP
+    assert not run.extra_vars.exists()
 
 
 @pytest.mark.parametrize("args", [(), ("-d",)], ids=["normal", "debug"])

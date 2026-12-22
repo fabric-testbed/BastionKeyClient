@@ -46,10 +46,11 @@ from bastion_key_client.core_api import (ConfigError, FetchError, fetch_bastion_
 
 TSFORMAT = "%Y-%m-%d %H:%M:%S%z"
 
-# the shell sees these modulo 256, i.e. 255, 254 and 253
+# the shell sees these modulo 256, i.e. 255, 254, 253 and 252
 EXIT_CONFIG = -1
 EXIT_LOCKED = -2
 EXIT_FETCH = -3
+EXIT_PLAYBOOK = -4
 
 lock = None
 logger = None
@@ -118,7 +119,8 @@ def main(argv=None):
     parser.add_argument("-d", "--debug", action="count",
                         help="Turn on debugging")
     parser.add_argument("-t", "--test", action="count",
-                        help="Do not execute the playbook, simply collect the playbook extra variables in a file.")
+                        help="Do not execute the playbook or save the timestamp, "
+                             "simply collect the playbook extra variables in a file.")
 
     args = parser.parse_args(argv)
 
@@ -238,6 +240,10 @@ def main(argv=None):
                 output_fd=sys.stdout,
                 error_fd=sys.stderr,
             )
+            if rc != 0:
+                logger.error(f'Ansible playbook failed with status {rc}, keeping extra vars file '
+                             f'{dotconfig["EXTRA_VARS_FILE"]}. The next run will query from the same time. Exiting.')
+                sys.exit(EXIT_PLAYBOOK)
             logger.info(f'Ansible playbook exited with status {rc}, deleting extra vars file.')
             os.remove(dotconfig["EXTRA_VARS_FILE"])
         else:
@@ -245,9 +251,11 @@ def main(argv=None):
     else:
         logger.info(f'No user keys added or removed, exiting')
 
-    # Last, so that a run that dies before this point is repeated from the same time
-    with open(dotconfig["TIMESTAMP_FILE"], "w", encoding='utf8') as f:
-        f.write(query_time.strftime(TSFORMAT))
+    # Last, so that a run that dies before this point is repeated from the same time.
+    # Not in test mode, which applies nothing: a real run still has to fetch these changes.
+    if args.test is None:
+        with open(dotconfig["TIMESTAMP_FILE"], "w", encoding='utf8') as f:
+            f.write(query_time.strftime(TSFORMAT))
 
 
 if __name__ == "__main__":
