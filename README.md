@@ -6,6 +6,15 @@ Client for automatically managing SSH keys in bastion hosts
 
 ## Release notes
 
+### 1.10.0
+- Authenticates to CoreAPI with a managed service token sent as `Authorization: Bearer`. The `UIS_API_SECRET`
+  query parameter remains as a fallback for when no token is configured.
+- A failed API call now stops the run with a non-zero exit code: no home directory scan, no playbook, and
+  the saved timestamp stays where it was so that the next run repeats the query.
+- `UIS_HOST_SSL_VALIDATE` is case-insensitive. See [Upgrading to 1.10.0](#upgrading-to-1100).
+- Added a request timeout (`UIS_API_TIMEOUT`).
+- Raised the minimum versions of `requests`, `urllib3`, `filelock` and `python-dotenv` past known advisories.
+
 ### 1.9.0
 - Removed vulnerable Authlib dependency (CVE-2026-27962).
 - Slimmed `requirements.txt` to direct dependencies with refreshed minimum versions.
@@ -30,8 +39,8 @@ their expiration date encoded as `..._(2021-11-11 11:11:11+0000)_` and expires/r
 UIS/CoreAPI provides the keys including the comment-encoded expiration date, login and full name of
 each affected user as part of the return of the `bastionkeys_get` endpoint. 
 
-The script saves the last time it ran as UTC timestamp in a file and uses that as a parameter in the next
-invocation. If no file exists it uses a preconfigured _backoff_ period to scan for keys. 
+The script saves the time of its last successful query as UTC timestamp in a file and uses that as a parameter in the next
+invocation. If the API call fails the file is left alone. If no valid file exists it uses a preconfigured _backoff_ period to scan for keys. 
 
 The script can reach into any home directory avoiding those that are
 specified on a special exclude list as part of its configuration. 
@@ -122,8 +131,11 @@ following parameters can be specified:
 | Parameter name        | (M)andatory or (O)ptional | Default value               | Notes                                                                                                                                                         |
 |-----------------------|---------------------------|-----------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | UIS_HOST_URL          | O                         | https://127.0.0.1:8443/     | UIS/CoreAPI URL                                                                                                                                               |
-| UIS_HOST_SSL_VALIDATE | O                         | True                        | UIS/CoreAPI SSL validation. Warnings from urllib will be printed if `False`                                                                                   |
-| UIS_API_SECRET        | M                         |                             | UIS/CoreAPI secret string                                                                                                                                     |
+| UIS_HOST_SSL_VALIDATE | O                         | True                        | UIS/CoreAPI SSL validation, case-insensitive: `true`/`1`/`yes` or `false`/`0`/`no`. Anything else leaves it on. A warning is logged when it is off            |
+| UIS_API_TOKEN_FILE    | O (preferred)             |                             | Path to a file holding the CoreAPI service token (`fabt_...`). Wins over `UIS_API_TOKEN`. Can also be set in the process environment                          |
+| UIS_API_TOKEN         | O                         |                             | The CoreAPI service token itself. Can also be set in the process environment                                                                                  |
+| UIS_API_SECRET        | O                         |                             | Legacy UIS/CoreAPI secret string, used only if no token is configured. One of the three credentials must be present                                           |
+| UIS_API_TIMEOUT       | O                         | 30                          | Request timeout in seconds. Can also be set in the process environment                                                                                        |
 | TIMESTAMP_FILE        | O                         | /tmp/bastion-timestamp      |                                                                                                                                                               |
 | LOCK_FILE             | O                         | /tmp/bastion-timestamp.lock |                                                                                                                                                               |
 | LOG_FILE              | O                         | stdout                      | Can be 'stdout' or a file name                                                                                                                                | 
@@ -132,6 +144,41 @@ following parameters can be specified:
 | EXCLUDE_LIST_FILE     | M                         |                             | Exclude home directories of these users (white space separated). To serve as a reminder, no default is provided, script exits with an error if not specified. |
 | HOME_PREFIX           | O                         | /home                       |
 | WITH_PREJUDICE        | O                         | False                       | If `True` remove keys that don't have a timestamp                                                                                                             |
+
+### Exit codes
+
+| Code | Meaning                                                                                            |
+|------|----------------------------------------------------------------------------------------------------|
+| 0    | The query succeeded. The result of the Ansible playbook is logged but does not affect the exit code |
+| 1    | Unexpected error (Python traceback on stderr)                                                      |
+| 2    | Invalid command line                                                                               |
+| 253  | The API call failed. Nothing was changed, the next run repeats the query                           |
+| 254  | Another instance holds the lock file                                                               |
+| 255  | Configuration error, including a missing, unreadable or malformed credential                       |
+
+## Upgrading to 1.10.0
+
+1. Put the token in a file readable by root only, for example:
+   ```bash
+   $ sudo install -m 600 -o root -g root /dev/null /etc/bastion-key-client.token
+   $ sudoedit /etc/bastion-key-client.token
+   ```
+   Keep this file mode 600 and owned by root (or by the account that runs the script, if that isn't root).
+2. Add `UIS_API_TOKEN_FILE=/etc/bastion-key-client.token` to the `.env` file. `UIS_API_SECRET` can stay for now:
+   it is not sent while a token is configured, and it is **not** used if the token is unreadable, malformed or
+   rejected by the server.
+3. Confirm that it works: the log should show `Using time ... to query UIS/CoreAPI with token id ...` followed by
+   `Retrieved ... keys`, and the exit code should be 0. If you check with `-t`, use a copy of the `.env` file with a
+   different `TIMESTAMP_FILE` and `EXTRA_VARS_FILE`: `-t` also advances the timestamp, so the changes it
+   retrieves would otherwise never be applied.
+4. Remove `UIS_API_SECRET` from the `.env` file.
+
+**Check `UIS_HOST_SSL_VALIDATE` before upgrading.** Earlier versions verified the server certificate only if the value
+was exactly `True`; `true`, `1` or `yes` silently turned verification off. These now turn it on, so a host with a
+self-signed or otherwise untrusted certificate will start failing with exit code 253. Install the CA certificate, or set the
+value to `false` explicitly.
+
+Redirects are no longer followed and count as a failed call: `UIS_HOST_URL` must be the final `https://` address.
 
 ## Logging
 
@@ -144,7 +191,17 @@ In addition the built-in ansible role has an ansible.cfg file that sets log path
 You can change this configuration on an already deployed system by editing this file typically located
 some place like `/usr/local/lib/python3.10/site-packages/bastion_key_client/ansible/fabric-bastion/ansible.cfg`.
 
+The token, the legacy secret and URLs containing it are never logged. For a token, only its 16-hex id is.
+
 ## Testing
+
+### Unit tests
+
+All HTTP is mocked, no CoreAPI instance is needed:
+```bash
+$ uv venv && uv pip install -r requirements-dev.txt
+$ uv run --no-project pytest
+```
 
 ### Smoke test with Docker
 
@@ -170,3 +227,8 @@ The [Vagrantfile](vagrant/centos8/Vagrantfile) provides a starting point but
 references CentOS 8 (EOL) and may need updating for current OS images.
 
 Create a `.env` configuration file and execute manually or via cron/systemd timer.
+
+### client-hammer.py (legacy)
+
+`utilities/client-hammer.py` is a legacy load-testing tool. It still authenticates with `UIS_API_SECRET` as a query
+parameter, does not support service tokens and depends on the retired `swagger_client` package.
