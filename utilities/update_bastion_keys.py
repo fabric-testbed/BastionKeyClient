@@ -32,9 +32,7 @@ import dotenv
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-import json
 
-import requests
 from filelock import FileLock, Timeout
 import ansible_runner
 
@@ -42,9 +40,17 @@ from bastion_key_client.bastion_key import BastionKey
 
 from bastion_key_client.bastion_ansible import BastionAnsibleUserList
 from bastion_key_client.bastion_homedir import HomedirScanner
+from bastion_key_client.core_api import (ConfigError, FetchError, fetch_bastion_keys, get_setting,
+                                         load_credential, parse_ssl_validate, parse_timeout)
 
 
 TSFORMAT = "%Y-%m-%d %H:%M:%S%z"
+
+# the shell sees these modulo 256, i.e. 255, 254, 253 and 252
+EXIT_CONFIG = -1
+EXIT_LOCKED = -2
+EXIT_FETCH = -3
+EXIT_PLAYBOOK = -4
 
 lock = None
 logger = None
@@ -61,7 +67,49 @@ def exit_handler():
             print("No lock was acquired, exiting")
 
 
-if __name__ == "__main__":
+def read_since_date(timestamp_file: str, backoff_minutes: int, now: datetime) -> str:
+    """
+    Time of the last successful query, or the backoff period if there isn't a
+    usable one. A damaged file must not be sent as is: the server would reject
+    it on every run and the file would never be replaced.
+    """
+    if os.path.isfile(timestamp_file):
+        with open(timestamp_file, "r", encoding="utf8", errors="replace") as f:
+            ts = f.read().strip()
+        try:
+            datetime.strptime(ts, TSFORMAT)
+            return ts
+        except ValueError:
+            logger.warning(f'No valid timestamp in {timestamp_file}, using the backoff period')
+    return (now - timedelta(minutes=backoff_minutes)).strftime(TSFORMAT)
+
+
+def to_bastion_keys(results: list) -> list[BastionKey]:
+    """
+    Convert API results, skipping unusable entries: one of them must not stop
+    the updates for everybody else.
+    """
+    keys = []
+    for entry in results:
+        if isinstance(entry, dict) and entry.get('login') is None:
+            # user without a bastion login
+            continue
+        try:
+            key = BastionKey(gecos=entry['gecos'], login=entry['login'],
+                             public_openssh=entry['public_openssh'], status=entry['status'])
+            usable = bool(key.gecos) and len(key.public_openssh.split()) >= 2
+        except (KeyError, TypeError, AttributeError):
+            usable = False
+        if usable:
+            keys.append(key)
+        else:
+            login = entry.get('login') if isinstance(entry, dict) else None
+            logger.error(f'Skipping a malformed key entry from UIS/CoreAPI for login {login}')
+    return keys
+
+
+def main(argv=None):
+    global lock, logger
 
     parser = argparse.ArgumentParser()
 
@@ -71,9 +119,10 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--debug", action="count",
                         help="Turn on debugging")
     parser.add_argument("-t", "--test", action="count",
-                        help="Do not execute the playbook, simply collect the playbook extra variables in a file.")
+                        help="Do not execute the playbook or save the timestamp, "
+                             "simply collect the playbook extra variables in a file.")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # massage the config with defaults
     dotconfig = dotenv.dotenv_values(args.config)
@@ -97,8 +146,8 @@ if __name__ == "__main__":
     if args.debug is None:
         # quiet all loggers
         loggers = [logging.getLogger(name) for name in logging.root.manager.loggerDict]
-        for logger in loggers:
-            logger.setLevel(logging.ERROR)
+        for other_logger in loggers:
+            other_logger.setLevel(logging.ERROR)
         logger.setLevel(logging.INFO)
         # configure our logger
         if dotconfig["LOG_FILE"] == 'stdout':
@@ -112,14 +161,18 @@ if __name__ == "__main__":
         # dump everything to stdout
         logger.setLevel(logging.DEBUG)
 
-    if not dotconfig.get("UIS_API_SECRET"):
-        logger.error(f".env configuration file must specify UIS_API_SECRET. "
-                     f"Update configuration and try again. Exiting")
-        sys.exit(-1)
+    try:
+        credential = load_credential(dotconfig)
+        timeout = parse_timeout(get_setting(dotconfig, "UIS_API_TIMEOUT"))
+    except ConfigError as e:
+        logger.error(f"{e}. Update configuration and try again. Exiting")
+        sys.exit(EXIT_CONFIG)
+    verify_ssl = parse_ssl_validate(dotconfig.get("UIS_HOST_SSL_VALIDATE"))
 
     if not dotconfig.get("EXCLUDE_LIST_FILE"):
         logger.error(f".env configuration file must specify EXCLUDE_LIST_FILE. "
                      f"Update configuration and try again. Exiting")
+        sys.exit(EXIT_CONFIG)
 
     # lock
     lock = FileLock(dotconfig["LOCK_FILE"], 0)
@@ -129,59 +182,23 @@ if __name__ == "__main__":
     except Timeout:
         logger.error(f"Unable to acquire file lock, another instance is likely executing. If you are sure,"
                      f" remove file {dotconfig['LOCK_FILE']} and try again. Exiting.")
-        sys.exit(-2)
+        sys.exit(EXIT_LOCKED)
 
-    # figure out how far to go back in time
-    if os.path.isfile(dotconfig["TIMESTAMP_FILE"]):
-        # read timestamp
-        with open(dotconfig["TIMESTAMP_FILE"], "r", encoding="utf8") as f:
-            ts = f.read()
-    else:
-        # use backoff period
-        now = datetime.now(timezone.utc)
-        delta = timedelta(minutes=int(dotconfig["BACKOFF_PERIOD"]))
-        check_instant = now - delta
-        logger.debug(f'{check_instant.tzname()}')
-        ts = check_instant.strftime(TSFORMAT)
+    # the next run asks for changes since this instant, so take it before the request
+    query_time = datetime.now(timezone.utc)
+    ts = read_since_date(dotconfig["TIMESTAMP_FILE"], int(dotconfig["BACKOFF_PERIOD"]), query_time)
+    logger.info(f'Using time {ts} to query UIS/CoreAPI with {credential} (now is {query_time.strftime(TSFORMAT)})')
 
-    # update timestamp
-    with open(dotconfig["TIMESTAMP_FILE"], "w", encoding='utf8') as f:
-        now = datetime.now(timezone.utc)
-        f.write(now.strftime(TSFORMAT))
-
-    logger.info(f'Using time {ts} to query UIS/CoreAPI (now is {now.strftime(TSFORMAT)})')
-
-    # prepare API client
-    api_call = dotconfig["UIS_HOST_URL"] + '/bastionkeys'
-    api_params = {'secret': dotconfig["UIS_API_SECRET"],
-                  'since_date': ts}
-    verify_ssl = True if dotconfig.get("UIS_HOST_SSL_VALIDATE", "True") == "True" else False
-
-    # call the api
-    core_api_result = None
     try:
-        api_session = requests.Session()
-        api_session.headers = {
-            'Accept': 'application/json'
-        }
-        logger.debug(f'Calling {api_call}')
-        response = api_session.get(api_call, params=api_params, verify=verify_ssl)
-        core_api_result = json.loads(response.text)
-    except requests.exceptions.ConnectionError:
-        logger.error(f'Unable to contact UIS/Core API at {dotconfig["UIS_HOST_URL"]}, continuing')
+        core_api_result = fetch_bastion_keys(dotconfig["UIS_HOST_URL"], credential, ts,
+                                             verify_ssl=verify_ssl, timeout=timeout)
+    except FetchError as e:
+        logger.error(f'{e}. No changes made, the next run will query from the same time. Exiting.')
+        sys.exit(EXIT_FETCH)
 
-    # populate initially
-    if core_api_result:
-        logger.info(f'Retrieved {core_api_result["size"]} keys with status {core_api_result["status"]}')
-        logger.debug(f'Full result {core_api_result=}')
-        # use filter in case CoreAPI returns invalid results without some  fields
-        key_list = [BastionKey(gecos=x['gecos'], login=x['login'], public_openssh=x['public_openssh'], status=x['status'])
-                    for x in filter(lambda y: y.get('login') is not None,
-                                    core_api_result['results'])]
-    else:
-        logger.error(f'Unable to parse the empty result from the API')
-
-    userlist = BastionAnsibleUserList(key_list)
+    logger.info(f'Retrieved {core_api_result.get("size")} keys with status {core_api_result.get("status")}')
+    logger.debug(f'Full result {core_api_result=}')
+    userlist = BastionAnsibleUserList(to_bastion_keys(core_api_result['results']))
 
     logger.debug(f'Account and key list after talking to UIS/CoreAPI: {userlist}')
 
@@ -223,6 +240,10 @@ if __name__ == "__main__":
                 output_fd=sys.stdout,
                 error_fd=sys.stderr,
             )
+            if rc != 0:
+                logger.error(f'Ansible playbook failed with status {rc}, keeping extra vars file '
+                             f'{dotconfig["EXTRA_VARS_FILE"]}. The next run will query from the same time. Exiting.')
+                sys.exit(EXIT_PLAYBOOK)
             logger.info(f'Ansible playbook exited with status {rc}, deleting extra vars file.')
             os.remove(dotconfig["EXTRA_VARS_FILE"])
         else:
@@ -230,4 +251,12 @@ if __name__ == "__main__":
     else:
         logger.info(f'No user keys added or removed, exiting')
 
+    # Last, so that a run that dies before this point is repeated from the same time.
+    # Not in test mode, which applies nothing: a real run still has to fetch these changes.
+    if args.test is None:
+        with open(dotconfig["TIMESTAMP_FILE"], "w", encoding='utf8') as f:
+            f.write(query_time.strftime(TSFORMAT))
 
+
+if __name__ == "__main__":
+    main()
