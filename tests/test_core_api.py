@@ -1,4 +1,7 @@
+import http.server
+import json
 import logging
+import threading
 
 import pytest
 import requests
@@ -158,12 +161,60 @@ def test_exception_does_not_carry_the_url(http):
     assert e.value.__suppress_context__
 
 
-def test_urllib3_log_lines_are_redacted(caplog):
+@pytest.fixture
+def local_api(monkeypatch):
+    """A real HTTP server on the loopback interface, so that urllib3 itself writes the log lines"""
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            body = json.dumps(OK).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "*")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    server.seen = seen
+    server.url = f"http://127.0.0.1:{server.server_port}"
+    yield server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def test_real_requests_leave_no_credential_in_the_logs(local_api, caplog):
     caplog.set_level(logging.DEBUG)
-    log = logging.getLogger("urllib3.connectionpool")
-    log.setLevel(logging.DEBUG)
-    # the shape of the line urllib3 logs for every request
-    log.debug('%s://%s:%s "%s %s %s" %s %s', "https", "h", 443, "GET",
-              f"/bastionkeys?secret={SECRET}&since_date=then", "HTTP/1.1", 200, 10)
+    caplog.set_level(logging.DEBUG, logger="urllib3.connectionpool")
+    assert fetch_bastion_keys(local_api.url, Credential(secret=SECRET), "then") == OK
+    assert fetch_bastion_keys(local_api.url, Credential(token=TOKEN), "then") == OK
+    # both arrived as intended, and the token request carried no secret
+    assert local_api.seen == [(f"/bastionkeys?since_date=then&secret={SECRET}", None),
+                              ("/bastionkeys?since_date=then", f"Bearer {TOKEN}")]
+    # urllib3 logged both requests, with the query string redacted
+    assert "/bastionkeys?since_date=then&secret=REDACTED" in caplog.text
+    assert '"GET /bastionkeys?since_date=then HTTP' in caplog.text
     assert SECRET not in caplog.text
-    assert "secret=REDACTED&since_date=then" in caplog.text
+    assert TOKEN_SECRET not in caplog.text
+
+
+def test_real_connection_failure_leaves_no_credential_in_the_logs(local_api, caplog):
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="urllib3.connectionpool")
+    local_api.shutdown()
+    local_api.server_close()  # nothing listens on the port any more
+    for credential in (Credential(secret=SECRET), Credential(token=TOKEN)):
+        with pytest.raises(FetchError) as e:
+            fetch_bastion_keys(local_api.url, credential, "then", timeout=5)
+        assert "ConnectionError" in str(e.value)
+        assert SECRET not in str(e.value) + caplog.text
+        assert TOKEN_SECRET not in str(e.value) + caplog.text
+    assert local_api.seen == []
