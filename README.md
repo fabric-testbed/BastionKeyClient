@@ -18,6 +18,9 @@ Client for automatically managing SSH keys in bastion hosts
 - `UIS_HOST_SSL_VALIDATE` is case-insensitive. See [Upgrading to 1.10.0](#upgrading-to-1100).
 - Added a request timeout (`UIS_API_TIMEOUT`).
 - Raised the minimum versions of `requests`, `urllib3`, `filelock` and `python-dotenv` past known advisories.
+- Logs a warning when the legacy `UIS_API_SECRET` is used, when the token file is accessible by group or others,
+  and when a token is sent to an address that is not `https://`.
+- A token set as `UIS_API_TOKEN` in the process environment is no longer passed on to the Ansible playbook.
 
 ### 1.9.0
 - Removed vulnerable Authlib dependency (CVE-2026-27962).
@@ -192,6 +195,12 @@ self-signed or otherwise untrusted certificate will start failing with exit code
 value to `false` explicitly.
 
 Redirects are no longer followed and count as a failed call: `UIS_HOST_URL` must be the final `https://` address.
+
+**On Python 3.10, set `LOCK_FILE` to a path in a directory that only root can write to**, for example
+`/run/bastion-key-client/bastion-timestamp.lock`. The default is in `/tmp`, and no `filelock` release that supports
+Python 3.10 fixes CVE-2026-112909 and CVE-2026-144405, which let another local user interfere with a lock file
+in a shared directory. On Python 3.11 and later a fixed `filelock` is installed, but a private directory is still the
+better place.
 
 ## Logging
 
