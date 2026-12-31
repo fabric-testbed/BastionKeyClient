@@ -5,6 +5,9 @@ on:
     tags: ["v*"]
 
 jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -12,6 +15,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.10"
+      - name: Check that the tag matches the package version
+        run: |
+          version="$(python -c 'from bastion_key_client import __VERSION__; print(__VERSION__)')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
       - run: pip install build
       - run: python -m build
       - uses: actions/upload-artifact@v4
@@ -20,7 +30,7 @@ jobs:
           path: dist/
 
   publish:
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     environment:
       name: pypi
