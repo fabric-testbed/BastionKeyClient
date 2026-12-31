@@ -167,6 +167,9 @@ def main(argv=None):
     except ConfigError as e:
         logger.error(f"{e}. Update configuration and try again. Exiting")
         sys.exit(EXIT_CONFIG)
+    # The credential is held in memory from here on. ansible-runner passes the environment on to the
+    # playbook and also saves it in an artifact file that outlives the run, so the token must not stay in it.
+    os.environ.pop("UIS_API_TOKEN", None)
     verify_ssl = parse_ssl_validate(dotconfig.get("UIS_HOST_SSL_VALIDATE"))
 
     if not dotconfig.get("EXCLUDE_LIST_FILE"):

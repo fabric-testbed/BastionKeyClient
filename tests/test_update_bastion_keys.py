@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -165,6 +166,22 @@ def test_failed_playbook_is_repeated_until_it_succeeds(run, http):
     assert [c.request.params["since_date"] for c in http.calls] == [OLD_TIMESTAMP] * 3
     assert run.timestamp.read_text() != OLD_TIMESTAMP
     assert not run.extra_vars.exists()
+
+
+def test_token_from_the_environment_does_not_reach_the_playbook(run, http, monkeypatch):
+    seen = []
+    mocked = run.module.ansible_runner.run_command
+
+    def run_command(**kwargs):
+        seen.append(os.environ.get("UIS_API_TOKEN"))
+        return mocked(**kwargs)
+
+    monkeypatch.setattr(run.module.ansible_runner, "run_command", run_command)
+    monkeypatch.setenv("UIS_API_TOKEN", TOKEN)
+    http.get(URL, json=ok(KEY))
+    assert run() == 0
+    assert http.calls[0].request.headers["Authorization"] == f"Bearer {TOKEN}"
+    assert seen == [None]
 
 
 @pytest.mark.parametrize("args", [(), ("-d",)], ids=["normal", "debug"])
