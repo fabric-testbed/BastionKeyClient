@@ -113,9 +113,12 @@ def load_credential(config: Mapping[str, Optional[str]]) -> Credential:
         source = f'token file {token_file}'
         try:
             with open(token_file, 'r', encoding='utf-8') as f:
+                mode = os.fstat(f.fileno()).st_mode
                 token = f.read().strip()
         except (OSError, UnicodeDecodeError) as e:
             raise ConfigError(f'Unable to read {source} ({type(e).__name__})') from None
+        if mode & 0o077:
+            logger.warning(f'The {source} is accessible by group or others, it should have mode 600')
         if not token:
             raise ConfigError(f'The {source} is empty')
     else:
@@ -130,6 +133,8 @@ def load_credential(config: Mapping[str, Optional[str]]) -> Credential:
         return Credential(token=token)
 
     if config.get("UIS_API_SECRET"):
+        logger.warning('No token is configured, using the legacy UIS_API_SECRET. It is deprecated: it is sent '
+                       'in the URL of every request and CoreAPI will stop accepting it. Set UIS_API_TOKEN_FILE')
         return Credential(secret=config["UIS_API_SECRET"])
 
     raise ConfigError('Configuration must specify UIS_API_TOKEN_FILE or UIS_API_TOKEN '
@@ -172,6 +177,8 @@ def fetch_bastion_keys(host_url: str, credential: Credential, since_date: str,
     params = {'since_date': since_date}
     auth = None
     if credential.token:
+        if not url.lower().startswith('https://'):
+            logger.warning('UIS_HOST_URL is not an https:// address, the token is sent unencrypted')
         # the server logs any secret it is sent, so never send both
         auth = _BearerAuth(credential.token)
     else:

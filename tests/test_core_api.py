@@ -50,6 +50,25 @@ def test_secret_is_used_without_a_token():
     assert load_credential({"UIS_API_SECRET": SECRET, "UIS_API_TOKEN": ""}) == Credential(secret=SECRET)
 
 
+def test_secret_use_is_warned_about(caplog):
+    load_credential({"UIS_API_SECRET": SECRET, "UIS_API_TOKEN_FILE": ""})
+    assert "UIS_API_SECRET. It is deprecated" in caplog.text
+    assert SECRET not in caplog.text
+    caplog.clear()
+    load_credential({"UIS_API_TOKEN": TOKEN, "UIS_API_SECRET": SECRET})
+    assert "deprecated" not in caplog.text
+
+
+@pytest.mark.parametrize("mode, warned", [(0o600, False), (0o400, False), (0o640, True), (0o604, True)])
+def test_token_file_open_to_others_is_warned_about(mode, warned, tmp_path, caplog):
+    path = tmp_path / "token"
+    path.write_text(TOKEN)
+    path.chmod(mode)
+    assert load_credential({"UIS_API_TOKEN_FILE": str(path)}).token == TOKEN
+    assert ("accessible by group or others" in caplog.text) is warned
+    assert TOKEN_SECRET not in caplog.text
+
+
 def test_no_credential():
     with pytest.raises(ConfigError):
         load_credential({})
@@ -119,6 +138,17 @@ def test_bearer_header_and_no_secret(http):
     request = http.calls[0].request
     assert request.headers["Authorization"] == f"Bearer {TOKEN}"
     assert request.params == {"since_date": "then"}
+
+
+def test_token_over_plain_http_is_warned_about(http, caplog):
+    plain = HOST.replace("https://", "http://")
+    http.get(URL, json=OK)
+    http.get(plain + "/bastionkeys", json=OK)
+    fetch_bastion_keys(HOST, Credential(token=TOKEN), "then")
+    fetch_bastion_keys(plain, Credential(secret=SECRET), "then")
+    assert "unencrypted" not in caplog.text
+    fetch_bastion_keys(plain, Credential(token=TOKEN), "then")
+    assert "the token is sent unencrypted" in caplog.text
 
 
 def test_netrc_does_not_replace_the_bearer_header(http, tmp_path, monkeypatch):
