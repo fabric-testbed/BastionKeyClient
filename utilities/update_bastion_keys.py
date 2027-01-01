@@ -157,6 +157,8 @@ def main(argv=None):
         handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - {%(filename)s:%(lineno)d} - '
                                                '[%(threadName)s] - %(levelname)s - %(message)s'))
         logger.addHandler(handler)
+        # the root handler from basicConfig() would print every record a second time
+        logger.propagate = False
     elif args.debug >= 1:
         # dump everything to stdout
         logger.setLevel(logging.DEBUG)
