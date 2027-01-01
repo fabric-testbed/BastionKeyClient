@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import stat
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -200,3 +201,12 @@ def test_no_secret_material_is_logged(run, http, caplog, capfd, config, reply, a
     assert everything
     assert TOKEN_SECRET not in everything
     assert SECRET not in everything
+
+
+def test_state_files_are_written_with_private_mode(run, http):
+    http.get(URL, json=ok(KEY))
+    assert run("-t", UIS_API_TOKEN=TOKEN) == 0
+    assert stat.S_IMODE(run.extra_vars.stat().st_mode) == 0o600
+    http.get(URL, json=ok())
+    assert run(UIS_API_TOKEN=TOKEN) == 0
+    assert stat.S_IMODE(run.timestamp.stat().st_mode) == 0o600

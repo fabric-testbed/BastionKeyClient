@@ -42,6 +42,7 @@ from bastion_key_client.bastion_ansible import BastionAnsibleUserList
 from bastion_key_client.bastion_homedir import HomedirScanner
 from bastion_key_client.core_api import (ConfigError, FetchError, fetch_bastion_keys, get_setting,
                                          load_credential, parse_ssl_validate, parse_timeout)
+from bastion_key_client.state_files import apply_defaults, ensure_parent_dir, write_private_text
 
 
 TSFORMAT = "%Y-%m-%d %H:%M:%S%z"
@@ -126,20 +127,7 @@ def main(argv=None):
 
     # massage the config with defaults
     dotconfig = dotenv.dotenv_values(args.config)
-    if not dotconfig.get("LOG_FILE"):
-        dotconfig["LOG_FILE"] = 'stdout'
-    if not dotconfig.get("TIMESTAMP_FILE"):
-        dotconfig["TIMESTAMP_FILE"] = "/tmp/bastion-timestamp"
-    if not dotconfig.get("UIS_HOST_URL"):
-        dotconfig["UIS_HOST_URL"] = "https://127.0.0.1:8443/"
-    if not dotconfig.get("BACKOFF_PERIOD"):
-        dotconfig["BACKOFF_PERIOD"] = "1440"  # one day
-    if not dotconfig.get("HOME_PREFIX"):
-        dotconfig["HOME_PREFIX"] = "/home"
-    if not dotconfig.get("LOCK_FILE"):
-        dotconfig["LOCK_FILE"] = "/tmp/bastion-timestamp.lock"
-    if not dotconfig.get("EXTRA_VARS_FILE"):
-        dotconfig["EXTRA_VARS_FILE"] = "/tmp/bastion-users.json"
+    apply_defaults(dotconfig)
 
     logging.basicConfig()
     logger = logging.getLogger('bastion-key-client')
@@ -178,6 +166,7 @@ def main(argv=None):
         sys.exit(EXIT_CONFIG)
 
     # lock
+    ensure_parent_dir(dotconfig["LOCK_FILE"])
     lock = FileLock(dotconfig["LOCK_FILE"], 0)
     logger.info("Acquiring lock file (trying at most for 5 seconds)")
     try:
@@ -225,8 +214,7 @@ def main(argv=None):
     if userlist.usercount > 0:
         # save to JSON extra vars file
         logger.info(f'Saving account and key information to extra vars file {dotconfig["EXTRA_VARS_FILE"]}')
-        with open(dotconfig['EXTRA_VARS_FILE'], 'w', encoding='utf-8') as f:
-            f.write(userlist.to_json())
+        write_private_text(dotconfig['EXTRA_VARS_FILE'], userlist.to_json())
         if args.test is None:
             logger.info(f'Executing Ansible role for the following users: {userlist.usernames} (keys added or removed)')
             # make sure our ansible cfg is respected
@@ -257,8 +245,7 @@ def main(argv=None):
     # Last, so that a run that dies before this point is repeated from the same time.
     # Not in test mode, which applies nothing: a real run still has to fetch these changes.
     if args.test is None:
-        with open(dotconfig["TIMESTAMP_FILE"], "w", encoding='utf8') as f:
-            f.write(query_time.strftime(TSFORMAT))
+        write_private_text(dotconfig["TIMESTAMP_FILE"], query_time.strftime(TSFORMAT))
 
 
 if __name__ == "__main__":
